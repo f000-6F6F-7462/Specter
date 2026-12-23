@@ -21,6 +21,16 @@ services:
     env_file: *env-file
     environment:
       SPECTER_AGENT__SPECTER_API_URL: http://api:8000
+      SPECTER_SERVICES__NATS_URL: nats://nats:4222
+      SPECTER_SECURITY__API_TOKEN_FILE: /run/secrets/specter_api_token
+    volumes:
+      - specter-data:/var/lib/specter
+    secrets:
+      - source: specter_api_token
+        target: /run/secrets/specter_api_token
+        mode: 0444
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
+      nats:
+        condition: service_healthy
