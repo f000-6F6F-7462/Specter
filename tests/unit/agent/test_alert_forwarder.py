@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -94,3 +95,38 @@ async def test_alert_forwarder_drains_queue_on_reconnect(tmp_path: Path) -> None
     assert drained_count == 2
     assert queue.count() == 0
     assert mock_sio.emit.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_alert_forwarder_serializes_concurrent_drains(tmp_path: Path) -> None:
+    queue = OfflineQueue(tmp_path / "queue.sqlite3")
+    queue.enqueue("alert_q1", "match_confirmed", {"target": "t1"})
+    queue.enqueue("alert_q2", "rule_triggered", {"rule": "r1"})
+
+    sent_ids: list[str] = []
+
+    async def fake_emit(_event: str, packet: dict[str, object], namespace: str) -> None:
+        assert namespace == "/agent"
+        await asyncio.sleep(0.02)
+        sent_ids.append(str(packet["alert_id"]))
+
+    mock_sio = MagicMock()
+    mock_sio.connected = True
+    mock_sio.emit = AsyncMock(side_effect=fake_emit)
+
+    mock_connector = MagicMock()
+    mock_connector.is_connected = True
+    mock_connector.sio = mock_sio
+
+    forwarder = AlertForwarder(
+        owner_id="specter",
+        message_bus=MagicMock(),
+        cloud_connector=mock_connector,
+        offline_queue=queue,
+    )
+
+    counts = await asyncio.gather(forwarder.drain_queue(), forwarder.drain_queue())
+
+    assert sorted(counts) == [0, 2]
+    assert sent_ids == ["alert_q1", "alert_q2"]
+    assert queue.count() == 0

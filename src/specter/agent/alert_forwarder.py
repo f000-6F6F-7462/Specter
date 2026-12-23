@@ -33,6 +33,7 @@ class AlertForwarder:
         self._offline_queue = offline_queue
         self._evidence_root = evidence_root
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._drain_lock = asyncio.Lock()
 
     def _read_snapshot_base64(self, snapshot_path: str | None) -> str | None:
         """Reads local snapshot JPEG and encodes it as base64 for transmission."""
@@ -95,42 +96,48 @@ class AlertForwarder:
         if not self._connector.is_connected or not self._connector.sio.connected:
             return 0
 
-        total_drained = 0
-        while True:
-            items = self._offline_queue.peek(limit=batch_size)
-            if not items:
-                break
+        async with self._drain_lock:
+            if not self._connector.is_connected or not self._connector.sio.connected:
+                return 0
 
-            acknowledged_ids: list[str] = []
-            for item in items:
-                snapshot_b64 = self._read_snapshot_base64(item.snapshot_path)
-                packet = {
-                    "alert_id": item.alert_id,
-                    "kind": item.event_kind,
-                    "payload": item.payload,
-                    "snapshot_base64": snapshot_b64,
-                    "buffered": True,
-                    "created_at": item.created_at,
-                }
-                try:
-                    await self._connector.sio.emit("agent:alert", packet, namespace="/agent")
-                    acknowledged_ids.append(item.alert_id)
-                except Exception as error:
-                    logger.warning("Failed to upload buffered alert %s: %s", item.alert_id, error)
-                    self._offline_queue.increment_retry([item.alert_id])
+            total_drained = 0
+            while True:
+                items = self._offline_queue.peek(limit=batch_size)
+                if not items:
                     break
 
-            if acknowledged_ids:
-                self._offline_queue.acknowledge(acknowledged_ids)
-                total_drained += len(acknowledged_ids)
+                acknowledged_ids: list[str] = []
+                for item in items:
+                    snapshot_b64 = self._read_snapshot_base64(item.snapshot_path)
+                    packet = {
+                        "alert_id": item.alert_id,
+                        "kind": item.event_kind,
+                        "payload": item.payload,
+                        "snapshot_base64": snapshot_b64,
+                        "buffered": True,
+                        "created_at": item.created_at,
+                    }
+                    try:
+                        await self._connector.sio.emit("agent:alert", packet, namespace="/agent")
+                        acknowledged_ids.append(item.alert_id)
+                    except Exception as error:
+                        logger.warning(
+                            "Failed to upload buffered alert %s: %s", item.alert_id, error
+                        )
+                        self._offline_queue.increment_retry([item.alert_id])
+                        break
 
-            # If fewer items than batch_size or error occurred, stop loop
-            if len(acknowledged_ids) < len(items):
-                break
+                if acknowledged_ids:
+                    self._offline_queue.acknowledge(acknowledged_ids)
+                    total_drained += len(acknowledged_ids)
 
-        if total_drained > 0:
-            logger.info("Flushed %d buffered alerts to cloud backend", total_drained)
-        return total_drained
+                # If fewer items than batch_size or error occurred, stop loop
+                if len(acknowledged_ids) < len(items):
+                    break
+
+            if total_drained > 0:
+                logger.info("Flushed %d buffered alerts to cloud backend", total_drained)
+            return total_drained
 
     async def run(self, shutdown_requested: asyncio.Event) -> None:
         """Subscribes to NATS alert events and runs the queue drain loop until shutdown."""
