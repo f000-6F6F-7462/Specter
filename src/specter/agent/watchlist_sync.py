@@ -70,10 +70,11 @@ class WatchlistSyncReconciler:
         body = {
             "name": payload.get("name", ""),
             "target_type": payload.get("target_type", "person"),
+            "kind": payload.get("kind", "watchlist"),
             "appearance_match_threshold_ratio": payload.get(
-                "appearance_match_threshold_ratio", 0.7
+                "appearance_match_threshold_ratio", 0.75
             ),
-            "face_match_threshold_ratio": payload.get("face_match_threshold_ratio", 0.6),
+            "face_match_threshold_ratio": payload.get("face_match_threshold_ratio", 0.45),
         }
         client = await self._get_client()
         should_close = self._http_client is None
@@ -109,6 +110,7 @@ class WatchlistSyncReconciler:
             else:
                 created = await self.create_local_watchlist(cloud_wl)
                 if created is not None:
+                    local_names[name] = created
                     stats["created"] += 1
                 else:
                     stats["failed"] += 1
