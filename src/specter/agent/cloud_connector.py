@@ -23,6 +23,7 @@ class CloudConnector:
         on_connected: Callable[[], Awaitable[None]] | None = None,
         on_camera_start: Callable[[str], Awaitable[None]] | None = None,
         on_camera_stop: Callable[[str], Awaitable[None]] | None = None,
+        on_push_requested: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Initializes the cloud connector with settings and event callbacks."""
         self._settings = settings
@@ -31,6 +32,7 @@ class CloudConnector:
         self._on_connected = on_connected
         self._on_camera_start = on_camera_start
         self._on_camera_stop = on_camera_stop
+        self._on_push_requested = on_push_requested
         self._sio = socketio.AsyncClient(
             reconnection=True,
             reconnection_attempts=0,  # retry indefinitely
@@ -110,11 +112,12 @@ class CloudConnector:
 
         async def on_cloud_request_camera_sync(_data: Any = None) -> None:
             logger.info("Cloud requested camera catalog from agent")
-            if self._on_connected is not None:
+            callback = self._on_push_requested or self._on_connected
+            if callback is not None:
                 try:
-                    await self._on_connected()
+                    await callback()
                 except Exception as error:
-                    logger.error("Error in on_connected callback: %s", error)
+                    logger.error("Error in camera push callback: %s", error)
 
         self._sio.on("connect", on_connect, namespace="/agent")
         self._sio.on("disconnect", on_disconnect, namespace="/agent")
@@ -211,9 +214,6 @@ class CloudConnector:
                     }
                     await self._sio.emit("agent:heartbeat", payload, namespace="/agent")
                     logger.debug("Sent heartbeat to cloud backend")
-                    # Refresh cameras on each heartbeat so cloud in-memory store remains current
-                    if self._on_connected is not None:
-                        await self._on_connected()
                 except Exception as error:
                     logger.debug("Failed during heartbeat sync: %s", error)
 

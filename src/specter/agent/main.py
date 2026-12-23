@@ -44,6 +44,8 @@ async def _subscribe_camera_status_forwarder(
             cam_id = data.get("camera_id") or data.get("entity_id", "")
             new_status = data.get("status") or data.get("live_status", "")
             if cam_id and new_status:
+                if not (connector.is_connected and connector.sio.connected):
+                    return
                 await connector.sio.emit(
                     "agent:camera:status_changed",
                     {"cameraId": cam_id, "status": new_status},
@@ -78,7 +80,7 @@ def _setup_watchlist_sync(
     """Configures watchlist synchronizer and registers its Socket.IO event handler."""
     watchlist_reconciler = WatchlistSyncReconciler(
         specter_api_url=settings.agent.specter_api_url,
-        owner_id=settings.agent.owner_id,
+        owner_id=settings.agent.local_owner_id,
         api_token=api_token,
         backend_url=settings.agent.backend_url,
         agent_token=settings.agent.agent_token,
@@ -121,6 +123,13 @@ def _build_cloud_connector(
             except Exception as error:
                 logger.warning("Failed to push camera sync on connect: %s", error)
 
+    async def on_push_requested() -> None:
+        if connector_holder:
+            try:
+                await reconciler.push_local_cameras(connector_holder[0])
+            except Exception as error:
+                logger.warning("Failed to push requested camera catalog: %s", error)
+
     async def on_camera_start(camera_id: str) -> None:
         try:
             success = await reconciler.start_local_camera(camera_id)
@@ -152,6 +161,7 @@ def _build_cloud_connector(
         on_connected=on_connected,
         on_camera_start=on_camera_start,
         on_camera_stop=on_camera_stop,
+        on_push_requested=on_push_requested,
     )
     connector_holder.append(connector)
     return connector
@@ -208,7 +218,7 @@ async def run(settings: Settings, shutdown_requested: asyncio.Event) -> None:
     await _subscribe_camera_status_forwarder(message_bus, connector)
 
     alert_forwarder = AlertForwarder(
-        owner_id=settings.agent.owner_id,
+        owner_id=settings.agent.local_owner_id,
         message_bus=message_bus,
         cloud_connector=connector,
         offline_queue=offline_queue,
