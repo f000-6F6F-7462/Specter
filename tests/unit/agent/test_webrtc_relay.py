@@ -87,6 +87,44 @@ async def test_webrtc_relay_handles_upstream_failure_gracefully() -> None:
     )
 
     assert answer is None
+    connector.sio.emit.assert_awaited_once_with(
+        "webrtc:error",
+        {
+            "cameraId": "cam-offline",
+            "correlationId": "corr-999",
+            "clientSocketId": "client-sock-999",
+            "error": "Failed to establish local WebRTC stream",
+            "retryable": True,
+        },
+        namespace="/agent",
+    )
+
+
+@pytest.mark.asyncio
+async def test_webrtc_relay_does_not_emit_error_when_disconnected() -> None:
+    connector = MagicMock()
+    connector.is_connected = False
+    connector.sio.connected = False
+    connector.sio.emit = AsyncMock()
+
+    http_client = AsyncMock(spec=httpx.AsyncClient)
+    http_client.post.side_effect = httpx.ConnectError("Connection refused")
+
+    relay = WebRtcRelay(
+        cloud_connector=connector,
+        specter_api_url="http://127.0.0.1:8000",
+        owner_id="test-owner",
+        http_client=http_client,
+    )
+
+    answer = await relay.handle_offer(
+        camera_id="cam-offline",
+        sdp_offer="v=0\r\no=browser ...",
+        correlation_id="corr-000",
+        client_socket_id="client-sock-000",
+    )
+
+    assert answer is None
     connector.sio.emit.assert_not_called()
 
 

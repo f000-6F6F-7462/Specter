@@ -116,6 +116,18 @@ class WebRtcRelay:
             return answer_sdp
         except httpx.HTTPError as error:
             logger.error("Failed to exchange WebRTC SDP for camera %s: %s", camera_id, error)
+            if self._connector.is_connected or self._connector.sio.connected:
+                await self._connector.sio.emit(
+                    "webrtc:error",
+                    {
+                        "cameraId": camera_id,
+                        "correlationId": correlation_id,
+                        "clientSocketId": client_socket_id,
+                        "error": "Failed to establish local WebRTC stream",
+                        "retryable": True,
+                    },
+                    namespace="/agent",
+                )
             return None
 
     def register_handlers(self) -> None:
