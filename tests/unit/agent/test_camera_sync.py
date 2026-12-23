@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 import pytest
 
@@ -145,3 +147,83 @@ async def test_camera_sync_deletes_removed_cameras() -> None:
     assert stats["deleted"] == 1
     assert stats["created"] == 0
     assert stats["updated"] == 0
+
+
+@pytest.mark.asyncio
+async def test_camera_sync_deduplicates_duplicate_names_in_batch() -> None:
+    created_cameras: list[dict[str, str]] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json=created_cameras)
+        if request.method == "POST" and request.url.path.endswith("/cameras"):
+            cam = {"id": f"cam_{len(created_cameras) + 1}", "name": "Mobile-EDUF"}
+            created_cameras.append(cam)
+            return httpx.Response(201, json=cam)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+        reconciler = CameraSyncReconciler(
+            specter_api_url="http://127.0.0.1:8000",
+            owner_id="specter",
+            api_token="test-token",
+            http_client=client,
+        )
+        cloud_cameras = [
+            {"id": "c1", "name": "Mobile-EDUF", "source_url": "rtsp://relay/1"},
+            {"id": "c2", "name": "Mobile-EDUF", "source_url": "rtsp://relay/1"},
+        ]
+        stats = await reconciler.reconcile(cloud_cameras)
+
+    assert stats["created"] == 1
+    assert stats["unchanged"] == 1
+    assert len(created_cameras) == 1
+
+
+@pytest.mark.asyncio
+async def test_camera_sync_serializes_concurrent_reconcile_calls() -> None:
+    local_cameras: list[dict[str, object]] = []
+    create_count = 0
+
+    async def mock_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal create_count
+        if request.method == "GET":
+            await asyncio.sleep(0.02)
+            return httpx.Response(200, json=list(local_cameras))
+        if request.method == "POST" and request.url.path.endswith("/cameras"):
+            create_count += 1
+            cam = {
+                "id": f"cam_{create_count}",
+                "name": "Mobile-EDUF",
+                "source_url": "rtsp://relay/1",
+                "desired_state": "stopped",
+                "watchlist_ids": [],
+                "detection_classes": [],
+                "is_enabled": True,
+            }
+            local_cameras.append(cam)
+            return httpx.Response(201, json=cam)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_handler)) as client:
+        reconciler = CameraSyncReconciler(
+            specter_api_url="http://127.0.0.1:8000",
+            owner_id="specter",
+            api_token="test-token",
+            http_client=client,
+        )
+        payload = [
+            {
+                "id": "cam_1",
+                "name": "Mobile-EDUF",
+                "source_url": "rtsp://relay/1",
+                "desired_state": "stopped",
+                "watchlist_ids": [],
+                "detection_classes": [],
+                "is_enabled": True,
+            }
+        ]
+        results = await asyncio.gather(reconciler.reconcile(payload), reconciler.reconcile(payload))
+
+    assert create_count == 1
+    assert sorted(r["created"] for r in results) == [0, 1]

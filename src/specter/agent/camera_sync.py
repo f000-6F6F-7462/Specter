@@ -1,5 +1,6 @@
 """Reconciles cameras between the remote cloud backend and the local Specter engine."""
 
+import asyncio
 import logging
 from typing import Any
 
@@ -25,6 +26,7 @@ class CameraSyncReconciler:
         self._local_owner_id = local_owner_id or owner_id
         self._api_token = api_token
         self._http_client = http_client
+        self._reconcile_lock = asyncio.Lock()
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -141,6 +143,11 @@ class CameraSyncReconciler:
         Returns:
             Dictionary with counts of created, updated, deleted, and unchanged cameras.
         """
+        async with self._reconcile_lock:
+            return await self._reconcile_unlocked(cloud_cameras)
+
+    async def _reconcile_unlocked(self, cloud_cameras: list[dict[str, Any]]) -> dict[str, int]:
+        """Performs camera reconciliation while the reconcile lock is held."""
         stats = {"created": 0, "updated": 0, "deleted": 0, "unchanged": 0}
         try:
             local_cameras = await self.fetch_local_cameras()
@@ -148,46 +155,26 @@ class CameraSyncReconciler:
             logger.error("Failed to fetch local cameras for reconciliation: %s", error)
             return stats
 
-        local_cameras_by_id = {str(cam["id"]): cam for cam in local_cameras}
-        local_cameras_by_name = {str(cam["name"]): cam for cam in local_cameras}
-        cloud_cameras_by_id = {str(cam["id"]): cam for cam in cloud_cameras if "id" in cam}
+        local_by_id = {str(cam["id"]): cam for cam in local_cameras}
+        local_by_name = {str(cam["name"]): cam for cam in local_cameras}
+        cloud_by_id = {str(cam["id"]): cam for cam in cloud_cameras if "id" in cam}
+        cloud_names = {str(cam["name"]) for cam in cloud_cameras if cam.get("name")}
 
         client = await self._get_client()
         should_close = self._http_client is None
 
         try:
-            # 1. Create or update cameras that exist in cloud
             for cloud_cam in cloud_cameras:
-                cloud_id = str(cloud_cam.get("id", ""))
-                cloud_name = str(cloud_cam.get("name", ""))
-
-                # Match by id or fallback to name if locally created
-                matching_local = local_cameras_by_id.get(cloud_id) or local_cameras_by_name.get(
-                    cloud_name
+                outcome = await self._reconcile_single_camera(
+                    client, cloud_cam, local_by_id, local_by_name
                 )
+                if outcome is not None:
+                    stats[outcome] += 1
 
-                if matching_local is None:
-                    # Create camera locally
-                    await self._create_local_camera(client, cloud_cam)
-                    stats["created"] += 1
-                else:
-                    # Update if changed
-                    is_modified = await self._update_local_camera_if_needed(
-                        client, matching_local, cloud_cam
-                    )
-                    if is_modified:
-                        stats["updated"] += 1
-                    else:
-                        stats["unchanged"] += 1
-
-            # 2. Delete local cameras that are no longer in cloud
-            for local_id, local_cam in local_cameras_by_id.items():
-                if local_id not in cloud_cameras_by_id and local_cam.get("name") not in {
-                    c.get("name") for c in cloud_cameras
-                }:
+            for local_id, local_cam in list(local_by_id.items()):
+                if local_id not in cloud_by_id and local_cam.get("name") not in cloud_names:
                     await self._delete_local_camera(client, local_id)
                     stats["deleted"] += 1
-
         finally:
             if should_close:
                 await client.aclose()
@@ -195,9 +182,40 @@ class CameraSyncReconciler:
         logger.info("Camera reconciliation completed: %s", stats)
         return stats
 
+    async def _reconcile_single_camera(
+        self,
+        client: httpx.AsyncClient,
+        cloud_cam: dict[str, Any],
+        local_by_id: dict[str, dict[str, Any]],
+        local_by_name: dict[str, dict[str, Any]],
+    ) -> str | None:
+        """Creates or updates one cloud camera locally and indexes new creations."""
+        cloud_id = str(cloud_cam.get("id", ""))
+        cloud_name = str(cloud_cam.get("name", ""))
+        if not cloud_name or not cloud_cam.get("source_url"):
+            logger.warning("Skipping cloud camera missing name or source_url: id=%s", cloud_id)
+            return None
+
+        # Match by id or fallback to name if locally created
+        matching_local = local_by_id.get(cloud_id) or local_by_name.get(cloud_name)
+        if matching_local is None:
+            created = await self._create_local_camera(client, cloud_cam)
+            if created is None:
+                return None
+            created_id = str(created.get("id", ""))
+            if created_id:
+                local_by_id[created_id] = created
+            if cloud_id:
+                local_by_id[cloud_id] = created
+            local_by_name[cloud_name] = created
+            return "created"
+
+        is_modified = await self._update_local_camera_if_needed(client, matching_local, cloud_cam)
+        return "updated" if is_modified else "unchanged"
+
     async def _create_local_camera(
         self, client: httpx.AsyncClient, cloud_cam: dict[str, Any]
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Creates a camera on the local Specter engine and starts it if desired."""
         url = f"{self._specter_api_url}/owners/{self._local_owner_id}/cameras"
         body = {
@@ -222,8 +240,10 @@ class CameraSyncReconciler:
                 start_response = await client.post(start_url, headers=self._headers)
                 start_response.raise_for_status()
                 logger.info("Started local camera (id: %s)", camera_id)
+            return created
         except Exception as error:
             logger.error("Failed to create local camera '%s': %s", cloud_cam.get("name"), error)
+            return None
 
     async def _update_local_camera_if_needed(
         self,
